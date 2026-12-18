@@ -33,7 +33,7 @@ from pesmaker.cli_next import (
     submit_action_label,
 )
 from pesmaker.config.io import load_config
-from pesmaker.dataset.extxyz import collect_labeled_dataset
+from pesmaker.dataset.extxyz import collect_failed_structures, collect_labeled_dataset
 from pesmaker.generators.structures import (
     GenerateResult,
     format_generate_summary,
@@ -144,10 +144,15 @@ def main(argv: list[str] | None = None) -> int:
 
     collect_parser = subparsers.add_parser(
         "collect",
-        help="Collect completed SCF calculations into a training set.",
-        description="Collect completed SCF outputs into a training dataset.",
+        help="Collect labeled SCF results or failed input structures.",
+        description="Collect labeled SCF results or export failed input structures.",
     )
     _add_config_argument(collect_parser)
+    collect_parser.add_argument(
+        "--failed",
+        action="store_true",
+        help="Export failed SCF inputs to failed.xyz and failed_manifest.jsonl.",
+    )
 
     train_setup_parser = subparsers.add_parser(
         "train-setup",
@@ -292,6 +297,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "collect":
+            if args.failed:
+                result = collect_failed_structures(config)
+                _print_stage_result(result, warning_limit=None)
+                return 0
             print_collection_starting(config)
             _print_stage_result(collect_labeled_dataset(config))
             return 0
@@ -516,7 +525,7 @@ def _print_generate_summary(result: GenerateResult) -> None:
     print()
 
 
-def _print_stage_result(result: StageResult) -> None:
+def _print_stage_result(result: StageResult, *, warning_limit: int | None = 5) -> None:
     """Print a concise setup or collection result summary."""
     print(result.message)
     if result.output_dir != Path("."):
@@ -525,9 +534,10 @@ def _print_stage_result(result: StageResult) -> None:
     print()
     if result.warnings:
         print("Warnings:")
-        for warning in result.warnings[:5]:
+        shown = result.warnings[:warning_limit]
+        for warning in shown:
             print(f"  - {warning}")
-        omitted = len(result.warnings) - 5
+        omitted = len(result.warnings) - len(shown)
         if omitted > 0:
             print(f"  - ... {omitted} more warning(s)")
         print()

@@ -14,16 +14,18 @@
 # You should have received a copy of the GNU General Public License
 # along with PESMaker. If not, see <https://www.gnu.org/licenses/>.
 
-"""Collect VASP OUTCAR files into labeled extxyz train/test datasets."""
+"""Collect VASP results and failed input structures into extxyz files."""
 
 from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
 from glob import glob
+import json
 from pathlib import Path
 import random
 import re
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
@@ -34,6 +36,7 @@ from pesmaker.jobs.submit import (
     VASP_SCF_NOT_CONVERGED_MARKER,
 )
 from pesmaker.results import StageResult
+from pesmaker.structures.io import load_structure, write_structure
 
 
 @dataclass(frozen=True)
@@ -57,12 +60,7 @@ def collect_labeled_dataset(config: PESMakerConfig) -> StageResult:
     options = config.collecting.options
     output_path = Path(str(options.get("dataset_path", "train.xyz")))
     output_dir = output_path.parent
-    outputs = _matched_outcars(options)
-    if not outputs:
-        raise ValueError(
-            "no VASP outputs matched pattern(s): "
-            f"{', '.join(_outcar_patterns(options))}"
-        )
+    outputs = _required_outcars(options)
 
     frames: list[LabeledFrame] = []
     collection_records: list[tuple[Path, int]] = []
@@ -137,6 +135,91 @@ def collect_labeled_dataset(config: PESMakerConfig) -> StageResult:
         ),
         warnings=tuple(warnings),
     )
+
+
+def collect_failed_structures(config: PESMakerConfig) -> StageResult:
+    """Export original POSCAR geometries for failed VASP single-point calculations."""
+    from ase.io import ParseError
+
+    options = config.collecting.options
+    outputs = _required_outcars(options)
+    check_scf_convergence = _check_scf_convergence(config)
+    check_vasp_completion = _check_vasp_completion(config)
+    trajectory = Path("failed.xyz")
+    manifest = Path("failed_manifest.jsonl")
+    frames = []
+    records = []
+    seen_workdirs: set[Path] = set()
+    warnings: list[str] = []
+    for outcar in outputs:
+        workdir = outcar.parent.resolve()
+        if workdir in seen_workdirs:
+            continue
+        seen_workdirs.add(workdir)
+        failure = _failed_outcar_reason(
+            outcar,
+            options,
+            check_scf_convergence=check_scf_convergence,
+            check_vasp_completion=check_vasp_completion,
+        )
+        if failure is None:
+            continue
+        reason, detail = failure
+        poscar = outcar.with_name("POSCAR")
+        try:
+            atoms = load_structure(poscar)
+        except (
+            OSError, ValueError, IndexError, KeyError, RuntimeError, ParseError
+        ) as exc:
+            warnings.append(
+                f"Skipped failed calculation {outcar}: cannot read {poscar} ({exc})"
+            )
+            continue
+
+        record = {
+            "path": trajectory.name,
+            "frame_index": len(frames),
+            "source_poscar": poscar.as_posix(),
+            "source_outcar": outcar.as_posix(),
+            "failure_reason": reason,
+        }
+        if detail is not None:
+            record["failure_detail"] = detail
+        frames.append(atoms)
+        records.append(record)
+
+    with TemporaryDirectory(dir=trajectory.parent, prefix=".pesmaker-failed-") as temp_dir:
+        temp_trajectory = Path(temp_dir) / trajectory.name
+        temp_manifest = Path(temp_dir) / manifest.name
+        write_structure(frames, temp_trajectory, fmt="extxyz")
+        with temp_manifest.open("w", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        temp_trajectory.replace(trajectory)
+        temp_manifest.replace(manifest)
+
+    return StageResult(
+        trajectory.parent,
+        (trajectory, manifest),
+        "Failed VASP structure collection complete.\n"
+        f"Calculations scanned : {len(seen_workdirs)}\n"
+        f"Failed calculations  : {len(frames) + len(warnings)}\n"
+        f"Structures exported  : {len(frames)}\n"
+        f"POSCARs skipped      : {len(warnings)}\n"
+        f"Trajectory           : {trajectory}\n"
+        f"Manifest             : {manifest}",
+        warnings=tuple(warnings),
+    )
+
+
+def _required_outcars(options: dict[str, Any]) -> list[Path]:
+    outputs = _matched_outcars(options)
+    if not outputs:
+        raise ValueError(
+            "no VASP outputs matched pattern(s): "
+            f"{', '.join(_outcar_patterns(options))}"
+        )
+    return outputs
 
 
 def _matched_outcars(options: dict[str, Any]) -> list[Path]:
@@ -413,18 +496,43 @@ def _weight_value(options: dict[str, Any]) -> float:
     return float(options.get("weight_value", 1.0))
 
 
+def _failed_outcar_reason(
+    path: Path,
+    options: dict[str, Any],
+    *,
+    check_scf_convergence: bool,
+    check_vasp_completion: bool,
+) -> tuple[str, str | None] | None:
+    try:
+        if check_scf_convergence and _outcar_has_marker(
+            path, VASP_SCF_NOT_CONVERGED_MARKER
+        ):
+            return "scf_nonconverged", None
+        if check_vasp_completion and not _outcar_has_marker(
+            path, VASP_COMPLETION_MARKER
+        ):
+            return "incomplete", None
+        _read_vasp_labeled_frame(path, options)
+    except (OSError, ValueError, IndexError) as exc:
+        return "unreadable", str(exc)
+    return None
+
+
+def _outcar_has_marker(path: Path, marker: bytes) -> bool:
+    with path.open("rb") as handle:
+        return any(marker in line for line in handle)
+
+
 def _outcar_is_nonconverged(path: Path) -> bool:
     try:
-        with path.open("rb") as handle:
-            return any(VASP_SCF_NOT_CONVERGED_MARKER in line for line in handle)
+        return _outcar_has_marker(path, VASP_SCF_NOT_CONVERGED_MARKER)
     except OSError:
         return True
 
 
 def _outcar_is_complete(path: Path) -> bool:
     try:
-        with path.open("rb") as handle:
-            return any(VASP_COMPLETION_MARKER in line for line in handle)
+        return _outcar_has_marker(path, VASP_COMPLETION_MARKER)
     except OSError:
         return False
 
