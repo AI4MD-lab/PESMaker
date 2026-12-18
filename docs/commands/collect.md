@@ -58,6 +58,32 @@ dataset file name that will be used only when `test_data_frames` is positive.
 Set `test_data_frames` to a positive integer only when you want PESMaker to
 randomly move that many structures into `test.xyz`.
 
+## Export failed SCF structures
+
+```bash
+pesmaker collect collect.yaml --failed
+```
+
+Run this after the SCF batch has stopped. The command uses the configured
+`outcar_pattern` or `outcar_patterns` and the collection checks to find
+nonconverged, incomplete, and unreadable VASP outputs. A calculation with no
+`OUTCAR` is outside this scan. The command can export structures even if the
+entire batch failed.
+
+- `failed.xyz` is a multi-frame Extended XYZ file. Each frame contains the
+  geometry from the original `POSCAR` in a failed calculation directory.
+- `failed_manifest.jsonl` records one entry per exported frame. Each entry has
+  `path`, a zero-based `frame_index`, `source_poscar`, `source_outcar`, and
+  `failure_reason` (`scf_nonconverged`, `incomplete`, or `unreadable`).
+
+Both files are written to the current directory. A missing or unreadable
+`POSCAR` is reported in the terminal and skipped. If the scan matches outputs
+but yields no exportable structures, both files are empty.
+
+Place `failed.xyz` in the input directory of a new SCF batch and pass that
+directory to [`scf-setup`](scf-setup.md) via `labeling.input_dir`. You can also
+keep both files together and specify `labeling.input_manifest` in the new YAML.
+
 ## Optional Filters
 
 Use `outcar_pattern` or `outcar_patterns` only when you want to restrict the

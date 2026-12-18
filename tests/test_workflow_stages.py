@@ -213,6 +213,127 @@ free  energy   TOTEN  =      {energy:.8f} eV
     )
 
 
+def test_collect_failed_exports_geometries_and_manifest(tmp_path, monkeypatch, capsys):
+    """Failed output stays separate and its manifest works as SCF input."""
+    from ase import Atoms
+    from ase.io import read, write
+
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "collect.yaml"
+    config.write_text(
+        "project: collect_failed\n"
+        "collecting:\n"
+        "  outcar_patterns:\n"
+        "    - labeling/**/OUTCAR\n"
+        f"    - '{(tmp_path / 'labeling').as_posix()}/**/OUTCAR'\n",
+        encoding="utf-8",
+    )
+    originals = {}
+    job_names = ("complete", "incomplete", "nonconverged", "unreadable")
+    for index, name in enumerate(job_names):
+        job = Path("labeling", name)
+        job.mkdir(parents=True)
+        atoms = Atoms(
+            "TePb",
+            positions=[[0.5 + index, 0.6, 0.7], [1.8, 2.4, 3.1]],
+            cell=[[5, 0, 0], [1, 6, 0], [0, 0, 7]],
+            pbc=True,
+        )
+        write(job / "POSCAR", atoms, format="vasp")
+        originals[name] = atoms
+
+    _write_fake_outcar(Path("labeling/complete/OUTCAR"))
+    _write_fake_outcar(Path("labeling/incomplete/OUTCAR"), include_completion=False)
+    _write_fake_outcar(Path("labeling/nonconverged/OUTCAR"))
+    with Path("labeling/nonconverged/OUTCAR").open("a", encoding="utf-8") as handle:
+        handle.write("The electronic self-consistency was not achieved in\n")
+    Path("labeling/unreadable/OUTCAR").write_text(
+        "General timing and accounting informations for this job\n", encoding="utf-8"
+    )
+    for name in ("bad_poscar", "missing_poscar"):
+        job = Path("labeling", name)
+        job.mkdir()
+        (job / "OUTCAR").write_text("truncated output\n", encoding="utf-8")
+    Path("labeling/bad_poscar/POSCAR").write_text("not a POSCAR\n", encoding="utf-8")
+    Path("excluded").mkdir()
+    Path("excluded/OUTCAR").touch()
+    write(Path("excluded/POSCAR"), originals["complete"], format="vasp")
+
+    assert main(["collect", str(config)]) == 0
+    train = Path("train.xyz").read_bytes()
+    summary = Path("train_collection_summary.txt").read_bytes()
+    assert not Path("failed.xyz").exists()
+    assert not Path("failed_manifest.jsonl").exists()
+    capsys.readouterr()
+
+    assert main(["collect", str(config), "--failed"]) == 0
+    exported = capsys.readouterr().out
+    assert "Calculations scanned : 6" in exported
+    assert "Structures exported  : 3" in exported
+    assert "bad_poscar" in exported
+    assert "missing_poscar" in exported
+    assert Path("train.xyz").read_bytes() == train
+    assert Path("train_collection_summary.txt").read_bytes() == summary
+
+    frames = read("failed.xyz", index=":", format="extxyz")
+    manifest = Path("failed_manifest.jsonl")
+    records = [
+        json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(frames) == len(records) == 3
+    assert [record["failure_reason"] for record in records] == [
+        "incomplete",
+        "scf_nonconverged",
+        "unreadable",
+    ]
+    for index, (frame, record) in enumerate(zip(frames, records)):
+        source = Path(record["source_poscar"])
+        original = originals[source.parent.name]
+        assert record["frame_index"] == index
+        assert record["path"] == "failed.xyz"
+        assert Path(record["source_outcar"]) == source.with_name("OUTCAR")
+        assert frame.get_chemical_symbols() == original.get_chemical_symbols()
+        assert frame.pbc.all()
+        assert np.allclose(frame.cell, original.cell)
+        assert np.allclose(frame.positions, original.positions)
+        assert frame.calc is None
+
+    config = Path("run.yaml")
+    config.write_text(
+        "project: relabel\nlabeling:\n"
+        "  input_manifest: failed_manifest.jsonl\n"
+        "  output_dir: relabeling\n",
+        encoding="utf-8",
+    )
+    assert main(["scf-setup", str(config)]) == 0
+    assert len(list(Path("relabeling").rglob("POSCAR"))) == len(frames)
+
+
+def test_collect_failed_handles_all_failed_and_empty_results(tmp_path, monkeypatch):
+    """A failed-only batch exports without train frames, then refreshes to empty."""
+    from ase import Atoms
+    from ase.io import write
+
+    monkeypatch.chdir(tmp_path)
+    config = Path("collect.yaml")
+    config.write_text("project: collect_failed\n", encoding="utf-8")
+    job = Path("labeling", "calc_000000")
+    job.mkdir(parents=True)
+    write(job / "POSCAR", Atoms("Te", cell=[3, 3, 3], pbc=True), format="vasp")
+    outcar = job / "OUTCAR"
+    _write_fake_outcar(outcar, include_completion=False)
+
+    assert main(["collect", str(config), "--failed"]) == 0
+    assert Path("failed.xyz").stat().st_size > 0
+    assert Path("failed_manifest.jsonl").stat().st_size > 0
+    assert not Path("train.xyz").exists()
+
+    _write_fake_outcar(outcar)
+    assert main(["collect", str(config), "--failed"]) == 0
+    assert Path("failed.xyz").stat().st_size == 0
+    assert Path("failed_manifest.jsonl").stat().st_size == 0
+
+
 def test_sampling_labeling_and_training_setup_write_stage_files(tmp_path):
     """Setup commands should prepare independent stage directories."""
     from ase import Atoms
